@@ -50,102 +50,189 @@ jobs:
           sudo ln -sf /usr/bin/llvm-objdump-14 /usr/local/bin/llvm-objdump
           sudo ln -sf /usr/bin/llvm-readelf-14 /usr/local/bin/llvm-readelf
 
-      - name: Cache kernel source
-        id: cache-kernel
-        uses: actions/cache@v4
-        with:
-          path: ~/kernel
-          key: gki-5.4-source-v12
-
-      - name: Clone GKI 5.10 kernel source
-        if: steps.cache-kernel.outputs.cache-hit != 'true'
+      - name: Clone GKI 5.4 kernel source
         run: |
-          git clone --depth=1 --single-branch \
-            -b android13-5.10 \
-            https://github.com/aosp-mirror/kernel_common.git \
-            ~/kernel || \
-          git clone --depth=1 --single-branch \
-            -b deprecated/android13-5.10 \
-            https://github.com/aosp-mirror/kernel_common.git \
-            ~/kernel
+          # The device stock kernel is 5.4.233-qgki, so use the android12-5.4 branch.
+          # Do not use android13-5.10 here: a 5.10 kernel cannot boot a 5.4 device.
+          if ! git clone --depth=1 --single-branch \
+              -b android12-5.4 \
+              https://github.com/aosp-mirror/kernel_common.git \
+              ~/kernel; then
+            rm -rf ~/kernel
+            git clone --depth=1 --single-branch \
+              -b deprecated/android12-5.4 \
+              https://github.com/aosp-mirror/kernel_common.git \
+              ~/kernel
+          fi
+          echo "Kernel source version:"
+          head -5 ~/kernel/Makefile
 
       - name: Download and integrate KernelSU
         run: |
           cd ~/kernel
-          # KernelSU v0.9.5 — manual integration (kprobe doesn't work on this device)
-          curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s v0.9.5
-          echo "KernelSU v0.9.5 downloaded"
+          # KernelSU v0.9.5 — last release supporting older non-GKI kernels.
+          curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/v0.9.5/kernel/setup.sh" | bash -s v0.9.5
+          echo "KernelSU v0.9.5 integrated"
 
-      - name: Apply KSU manual kernel patches
+      - name: Apply KernelSU manual hooks
         run: |
           cd ~/kernel
-          # === Patch 1: fs/exec.c - do_execveat_common ===
-          KSU_EXEC_HOOK='
-          #ifdef CONFIG_KSU
-          extern bool ksu_execveat_hook __read_mostly;
-          extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);
-          extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);
-          #endif
-          '
-          sed -i "/^static int do_execveat_common/i${KSU_EXEC_HOOK}" fs/exec.c
-          sed -i '/^static int do_execveat_common/,/^{/!b; /^{/a\
-          #ifdef CONFIG_KSU\
-          \tif (unlikely(ksu_execveat_hook))\
-          \t\tksu_handle_execveat(\&fd, \&filename, \&argv, \&envp, \&flags);\
-          \telse\
-          \t\tksu_handle_execveat_sucompat(\&fd, \&filename, \&argv, \&envp, \&flags);\
-          #endif' fs/exec.c
-          echo "Patch 1/3: fs/exec.c done"
+          python3 - <<'PY'
+          import pathlib
+          import sys
 
-          # === Patch 2: fs/open.c - faccessat ===
-          KSU_OPEN_HOOK='
-          #ifdef CONFIG_KSU
-          extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);
-          #endif
-          '
-          sed -i "/^SYSCALL_DEFINE3(faccessat/i${KSU_OPEN_HOOK}" fs/open.c
-          sed -i '/SYSCALL_DEFINE3(faccessat/,/if (mode/{/if (mode/i\
-          \t#ifdef CONFIG_KSU\
-          \t\tksu_handle_faccessat(\&dfd, \&filename, \&mode, NULL);\
-          \t#endif
-          }' fs/open.c
-          echo "Patch 2/3: fs/open.c done"
+          # KernelSU v0.9.5 manual hooks with CONFIG_KPROBES=n.
+          # fs/open.c (faccessat) is intentionally omitted: it is only an
+          # optional su-path compatibility hook, not needed for root.
+          hooks = [
+              (
+                  "fs/exec.c",
+                  "static int do_execveat_common(int fd, struct filename *filename,\n",
+                  (
+                      "#ifdef CONFIG_KSU\n"
+                      "extern bool ksu_execveat_hook __read_mostly;\n"
+                      "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,\n"
+                      "\t\t\t\tvoid *envp, int *flags);\n"
+                      "extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,\n"
+                      "\t\t\t\t\t void *argv, void *envp, int *flags);\n"
+                      "#endif\n"
+                  ),
+                  None,
+                  (
+                      "#ifdef CONFIG_KSU\n"
+                      "\tif (unlikely(ksu_execveat_hook))\n"
+                      "\t\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n"
+                      "\telse\n"
+                      "\t\tksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);\n"
+                      "#endif\n"
+                  ),
+              ),
+              (
+                  "fs/stat.c",
+                  "int vfs_statx(int dfd, const char __user *filename, int flags,\n",
+                  (
+                      "#ifdef CONFIG_KSU\n"
+                      "extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\n"
+                      "#endif\n"
+                  ),
+                  "unsigned int lookup_flags = LOOKUP_FOLLOW | LOOKUP_AUTOMOUNT;\n",
+                  (
+                      "#ifdef CONFIG_KSU\n"
+                      "\tksu_handle_stat(&dfd, &filename, &flags);\n"
+                      "#endif\n"
+                  ),
+              ),
+              (
+                  "fs/read_write.c",
+                  "ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)\n",
+                  (
+                      "#ifdef CONFIG_KSU\n"
+                      "extern bool ksu_vfs_read_hook __read_mostly;\n"
+                      "extern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr,\n"
+                      "\t\t\tsize_t *count_ptr, loff_t **pos);\n"
+                      "#endif\n"
+                  ),
+                  "ssize_t ret;\n",
+                  (
+                      "#ifdef CONFIG_KSU\n"
+                      "\tif (unlikely(ksu_vfs_read_hook))\n"
+                      "\t\tksu_handle_vfs_read(&file, &buf, &count, &pos);\n"
+                      "#endif\n"
+                  ),
+              ),
+              (
+                  "drivers/input/input.c",
+                  "static void input_handle_event(struct input_dev *dev,\n",
+                  (
+                      "#ifdef CONFIG_KSU\n"
+                      "extern bool ksu_input_hook __read_mostly;\n"
+                      "extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);\n"
+                      "#endif\n"
+                  ),
+                  "int disposition = input_get_disposition(dev, type, code, &value);\n",
+                  (
+                      "#ifdef CONFIG_KSU\n"
+                      "\tif (unlikely(ksu_input_hook))\n"
+                      "\t\tksu_handle_input_handle_event(&type, &code, &value);\n"
+                      "#endif\n"
+                  ),
+              ),
+          ]
 
-          # === Patch 3: fs/stat.c - vfs_fstatat ===
-          KSU_STAT_HOOK='
-          #ifdef CONFIG_KSU
-          extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
-          #endif
-          '
-          sed -i "/^int vfs_fstatat(/i${KSU_STAT_HOOK}" fs/stat.c
-          sed -i '/^int vfs_fstatat(/,/^{/!b; /^{/a\
-          \t#ifdef CONFIG_KSU\
-          \t\tksu_handle_stat(\&dfd, \&filename, \&flag);\
-          \t#endif' fs/stat.c
-          echo "Patch 3/3: fs/stat.c done"
+          for path, before_anchor, before_text, after_anchor, after_text in hooks:
+              p = pathlib.Path(path)
+              text = p.read_text()
+              if "ksu_handle_" in text or "ksu_vfs_read_hook" in text:
+                  print(f"[skip] {path}: already contains KernelSU hooks")
+                  continue
+              i = text.find(before_anchor)
+              if i < 0:
+                  sys.exit(f"[error] {path}: anchor not found: {before_anchor!r}")
+              text = text[:i] + before_text + text[i:]
+              i += len(before_text)
+              if after_anchor is None:
+                  j = text.find("{\n", i)
+                  if j < 0:
+                      sys.exit(f"[error] {path}: function body not found")
+                  j += 2
+              else:
+                  j = text.find(after_anchor, i)
+                  if j < 0:
+                      sys.exit(f"[error] {path}: body anchor not found: {after_anchor!r}")
+                  j += len(after_anchor)
+              text = text[:j] + after_text + text[j:]
+              p.write_text(text)
+              print(f"[ok] {path}")
 
-          echo "All KSU manual patches applied"
+          checks = {
+              "fs/exec.c": "ksu_handle_execveat(&fd",
+              "fs/stat.c": "ksu_handle_stat(&dfd",
+              "fs/read_write.c": "ksu_handle_vfs_read(&file",
+              "drivers/input/input.c": "ksu_handle_input_handle_event(&type",
+          }
+          for path, marker in checks.items():
+              if marker not in pathlib.Path(path).read_text():
+                  sys.exit(f"[error] verification failed for {path}")
+          print("All KernelSU manual hooks verified")
+          PY
 
       - name: Configure kernel
         run: |
           cd ~/kernel
           make O=out ARCH=arm64 mrproper 2>/dev/null || true
-          # Use STOCK kernel config from device boot.img
-          cp $GITHUB_WORKSPACE/stock_defconfig out/.config
-          # Disable kprobe (manual integration doesn't need it, avoids safe mode issues)
+          # Use STOCK kernel config from device boot.img for KMI compatibility
+          cp "$GITHUB_WORKSPACE/stock_defconfig" out/.config
+          # Manual KernelSU integration: kprobe must be off
           scripts/config --file out/.config --disable KPROBES
           scripts/config --file out/.config --disable KPROBE_EVENTS
           scripts/config --file out/.config --disable HAVE_KPROBES
-          # Enable KernelSU
           scripts/config --file out/.config --enable KSU
-          make O=out ARCH=arm64 olddefconfig
+          make O=out ARCH=arm64 \
+            CC=clang LD=ld.lld CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            olddefconfig
+          if grep -q '^CONFIG_KPROBES=y' out/.config; then
+            echo "KPROBES got re-enabled, disabling it again"
+            scripts/config --file out/.config --disable KPROBES
+            scripts/config --file out/.config --disable KPROBE_EVENTS
+            make O=out ARCH=arm64 \
+              CC=clang LD=ld.lld CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+              olddefconfig
+          fi
+          grep -q '^CONFIG_KSU=y' out/.config || { echo "ERROR: CONFIG_KSU is not enabled"; exit 1; }
+          grep -q '^# CONFIG_KPROBES is not set' out/.config || { echo "ERROR: CONFIG_KPROBES must be disabled"; exit 1; }
+          echo "Config OK (CONFIG_KSU=y, CONFIG_KPROBES=n)"
 
       - name: Build kernel
         run: |
           cd ~/kernel
-          # Sync config with clang environment (resolves LTO_CLANG, SHADOW_CALL_STACK, RELR etc.)
-          make O=out ARCH=arm64 CC=clang LD=ld.lld CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
-          # Build
+          set -o pipefail
+          # Re-run olddefconfig with the real clang toolchain so compiler-dependent
+          # options (LTO_CLANG, SHADOW_CALL_STACK, CFI, ...) match the stock config.
+          make O=out ARCH=arm64 \
+            CC=clang LD=ld.lld CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            olddefconfig
+          grep -q '^CONFIG_KSU=y' out/.config || { echo "ERROR: CONFIG_KSU lost after olddefconfig"; exit 1; }
+          grep -q '^# CONFIG_KPROBES is not set' out/.config || { echo "ERROR: CONFIG_KPROBES re-enabled"; exit 1; }
           make O=out \
             ARCH=arm64 \
             CC=clang \
@@ -180,6 +267,7 @@ jobs:
           cp out/arch/arm64/boot/Image.gz ~/artifacts/Image.gz 2>/dev/null || true
           find out/ -name "*.ko" -exec cp {} ~/artifacts/modules/ \; 2>/dev/null || true
           cp out/.config ~/artifacts/kernel_config 2>/dev/null || true
+          cp build.log ~/artifacts/ 2>/dev/null || true
           cd ~/artifacts
           tar -czf GKI-${KERNEL_VERSION}-${DEVICE}-${BUILD_TIME}.tar.gz *
           ls -lh ~/artifacts/
